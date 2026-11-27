@@ -2,5 +2,12 @@
 name = "kj"
 version = "0.1.0"
 edition = "2024"
-
+description = "Kōgnitara external REST API"
+license = "AGPL-3.0-or-later"
 [dependencies]
+axum = "0.8.9"
+clap = "4.6.10"
+klm = { git = "https://github.com/dualys/klm", rev = "b82a5d5" }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+tokio = { version = "1.54.1", features = ["full"] }
