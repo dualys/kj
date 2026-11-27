@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 description = "Kōgnitara external REST API"
 license = "AGPL-3.0-or-later"
+repository = "https://github.com/dualys/kj"
 [dependencies]
 axum = "0.8.9"
 clap = "4.6.10"
