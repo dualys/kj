@@ -664,7 +664,8 @@ dependencies = [
 [[package]]
 name = "klm"
 version = "0.2.0"
-source = "git+https://github.com/dualys/klm?rev=b82a5d5#b82a5d502371b60f4e63243c95c6887548d36925"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "979396a2cab45b7ad93595f3aa24c292e20eee91c528f34ea2a40d07217db16e"
 dependencies = [
  "blake3",
  "chrono",
