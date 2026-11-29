@@ -12,6 +12,69 @@ use std::io::{BufRead, BufReader};
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+use axum::http::Method;
+use axum::http::header::{AUTHORIZATION, CONTENT_TYPE};
+use tower_http::cors::{Any, CorsLayer};
+
+#[derive(Serialize)]
+pub struct TreeNode {
+    pub id: String,
+    pub brain: u8,
+    pub label: String,
+    pub description: String,
+    pub origin: String,
+    pub confidence: f32,
+    pub plasticity: f32,
+    pub affective_valence: f32,
+    pub tags: Vec<String>,
+}
+
+#[derive(Serialize)]
+pub struct TreeLink {
+    pub source: String,
+    pub target: String,
+    pub relation: String,
+    pub weight: f32,
+}
+
+#[derive(Serialize)]
+pub struct TreeResponse {
+    pub nodes: Vec<TreeNode>,
+    pub edges: Vec<TreeLink>,
+}
+
+pub async fn k_tree(State(state): State<AppState>) -> Json<TreeResponse> {
+    let mind = &state.mind;
+    let mut nodes = Vec::new();
+    let mut edges = Vec::new();
+
+    for (coord, brain) in &mind.swarm.brains {
+        for concept in brain.tree.concepts.values() {
+            nodes.push(TreeNode {
+                id: concept.id.0.clone(),
+                brain: coord.0,
+                label: concept.label.clone(),
+                description: concept.description.clone(),
+                origin: format!("{:?}", concept.origin),
+                confidence: concept.confidence,
+                plasticity: concept.plasticity,
+                affective_valence: concept.affective_valence,
+                tags: concept.tags.clone(),
+            });
+        }
+        for edge in &brain.tree.edges {
+            edges.push(TreeLink {
+                source: edge.source.0.clone(),
+                target: edge.target.0.clone(),
+                relation: format!("{:?}", edge.relation_type),
+                weight: edge.weight,
+            });
+        }
+    }
+
+    Json(TreeResponse { nodes, edges })
+}
+
 #[derive(Serialize)]
 pub struct DiffResponse {
     pub id: u64,
@@ -275,6 +338,11 @@ pub async fn k_status(State(state): State<AppState>) -> Json<StatusResponse> {
 }
 #[tokio::main]
 async fn main() {
+    let cors = CorsLayer::new()
+        .allow_origin(Any)
+        .allow_methods([Method::GET, Method::POST])
+        .allow_headers([CONTENT_TYPE, AUTHORIZATION]);
+
     let data_path = std::path::Path::new("/mnt/kognitara/data"); // ou via env
 
     let mind = load_kognitara(data_path).expect("Failed to load Kognitara");
@@ -282,11 +350,12 @@ async fn main() {
     let state = AppState {
         mind: Arc::new(mind),
     };
-
     let app = Router::new()
         .route("/status", get(k_status))
         .route("/proposals", get(k_proposals))
         .route("/diff/{id}", get(k_diff))
+        .route("/tree", get(k_tree))
+        .layer(cors)
         .with_state(state);
 
     let addr = SocketAddr::from(([0, 0, 0, 0], 7789));

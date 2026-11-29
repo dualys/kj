@@ -659,13 +659,14 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "tower-http",
 ]
 
 [[package]]
 name = "klm"
-version = "0.2.0"
+version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "979396a2cab45b7ad93595f3aa24c292e20eee91c528f34ea2a40d07217db16e"
+checksum = "13060a8415c8b69ce1543fa9f0107ff5e997502e853b6621a2cd946f98d3c349"
 dependencies = [
  "blake3",
  "chrono",
@@ -673,6 +674,7 @@ dependencies = [
  "crossterm",
  "cubefs",
  "getrandom",
+ "heapless",
  "indicatif",
  "inquire",
  "jinshu",
@@ -1175,6 +1177,21 @@ dependencies = [
  "tower-layer",
  "tower-service",
  "tracing",
+]
+
+[[package]]
+name = "tower-http"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "08a05a66a4fdd61cbbe0a1d755ffe0ca6aba159dd4820936a0ff8a8278245b9c"
+dependencies = [
+ "bitflags",
+ "bytes",
+ "http",
+ "percent-encoding",
+ "pin-project-lite",
+ "tower-layer",
+ "tower-service",
 ]
 
 [[package]]
