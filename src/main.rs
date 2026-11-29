@@ -12,6 +12,7 @@ use serde::Serialize;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
 use std::net::SocketAddr;
+use std::path::Path as StdPath;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -129,13 +130,65 @@ pub async fn k_status(State(state): State<AppState>) -> Result<Json<StatusRespon
         .filter(|h| is_hypothesis_ready(h, now))
         .count();
 
+    let usb_mounted = StdPath::new("/mnt/cubefs-usb").exists()
+        && state.data_path.parent().is_some_and(|p| p.exists());
+    let backup_ok = check_cubefs_backup_ok(StdPath::new("/mnt/cubefs-usb"));
+
+    // Vérification USB & sauvegarde
+    let next_research_ts = get_systemd_next_elapse("klm-research.timer");
+    let next_backup_ts = get_systemd_next_elapse("klm-backup.timer");
+
+    // Vérification espace disque via statvfs (Linux)
+    let disk_full = check_disk_full(&state.data_path);
+
     Ok(Json(StatusResponse {
         epoch: mind.swarm.global_epoch,
         concepts,
         hypotheses,
         sanctuary: mind.sanctuary.sanctuary_name.clone(),
         ready_proposals,
+        breaths: mind.swarm.cosmic_clock.total_breaths,
+        tides: mind.swarm.cosmic_clock.total_tides,
+        season: mind.swarm.cosmic_clock.season.label().to_string(),
+        conjunctions: mind.swarm.cosmic_clock.conjunctions_experienced,
+        usb_mounted,
+        backup_ok,
+        disk_full,
+        next_research_ts,
+        next_backup_ts,
     }))
+}
+
+fn check_cubefs_backup_ok(backup_dir: &StdPath) -> bool {
+    let Ok(entries) = fs::read_dir(backup_dir) else {
+        return false;
+    };
+    entries
+        .filter_map(Result::ok)
+        .filter_map(|e| e.metadata().ok()?.modified().ok())
+        .filter_map(|m| m.elapsed().ok())
+        .any(|age| age.as_secs() < 6 * 3600)
+}
+
+fn check_disk_full(path: &StdPath) -> bool {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let target = if path.exists() {
+        path
+    } else {
+        path.parent().unwrap_or(StdPath::new("/"))
+    };
+    let Ok(c_path) = CString::new(target.as_os_str().as_bytes()) else {
+        return false;
+    };
+    unsafe {
+        let mut stat: libc::statvfs = std::mem::zeroed();
+        if libc::statvfs(c_path.as_ptr(), &mut stat) == 0 {
+            let free_bytes = stat.f_bavail as u64 * stat.f_frsize as u64;
+            return free_bytes < 100 * 1024 * 1024; // Moins de 100 Mo libres
+        }
+    }
+    false
 }
 
 pub async fn k_tree(State(state): State<AppState>) -> Result<Json<TreeResponse>, StatusCode> {
@@ -360,6 +413,35 @@ fn is_hypothesis_ready(h: &klm::Hypothesis, now: i64) -> bool {
         .any(|e| e.revision == revision && matches!(e.relation, EvidenceRelation::Contradicts));
     age_seconds >= 12 * 3600 && !has_contradiction
 }
+fn get_systemd_next_elapse(unit: &str) -> Option<i64> {
+    let output = std::process::Command::new("systemctl")
+        .args(["--user", "list-timers", unit, "--no-pager", "--no-legend"])
+        .output()
+        .ok()?;
+
+    let line = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    // Format list-timers : "Sun 2026-11-29 20:08:12 CET  4h 44min left ..."
+    let parts: Vec<&str> = line.split_whitespace().collect();
+    if parts.len() < 4 {
+        return None;
+    }
+    let date_str = format!(
+        "{} {} {}",
+        parts.get(0).expect(""),
+        parts.get(1).expect(""),
+        parts.get(2).expect("")
+    );
+
+    let ts_out = std::process::Command::new("date")
+        .args(["-d", &date_str, "+%s"])
+        .output()
+        .ok()?;
+
+    String::from_utf8_lossy(&ts_out.stdout)
+        .trim()
+        .parse::<i64>()
+        .ok()
+}
 
 #[derive(Serialize)]
 pub struct StatusResponse {
@@ -368,6 +450,18 @@ pub struct StatusResponse {
     pub hypotheses: usize,
     pub sanctuary: String,
     pub ready_proposals: usize, // à calculer plus tard
+    // Temps cosmique de Kōgnitara (src/clock.rs)
+    pub breaths: u64,
+    pub tides: u64,
+    pub season: String,
+    pub conjunctions: u64,
+    // Santé matérielle & sauvegarde (pour la couleur du cercle)
+    pub usb_mounted: bool,
+    pub backup_ok: bool,
+    pub disk_full: bool,
+    // Timers systemd (timestamps UNIX en secondes)
+    pub next_research_ts: Option<i64>,
+    pub next_backup_ts: Option<i64>,
 }
 #[derive(Serialize)]
 pub struct BrainInfo {
