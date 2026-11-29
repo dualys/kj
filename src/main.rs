@@ -18,6 +18,7 @@ use std::sync::Arc;
 use std::time::SystemTime;
 use tokio::sync::RwLock;
 use tower_http::cors::{Any, CorsLayer};
+
 #[derive(Serialize)]
 pub struct TreeNode {
     pub id: String,
@@ -111,6 +112,208 @@ pub struct Proposal {
     pub has_contradiction: bool,
     pub current_timestamp: i64,
 }
+
+#[derive(Serialize)]
+pub struct NightReviewResponse {
+    pub total_reviews: usize,
+    pub items: Vec<serde_json::Value>,
+}
+
+#[derive(Serialize)]
+pub struct EquivalenceItem {
+    pub brain: u8,
+    pub id: u64,
+    pub left_id: String,
+    pub left_label: String,
+    pub right_id: String,
+    pub right_label: String,
+    pub source: String,
+    pub reason: String,
+    pub active: bool,
+    pub created_at: i64,
+}
+
+pub async fn k_equivalences(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<EquivalenceItem>>, StatusCode> {
+    let mind = state.mind().await?;
+    let mut items = Vec::new();
+
+    for (coord, brain) in &mind.swarm.brains {
+        for eq in &brain.tree.possible_equivalences {
+            items.push(EquivalenceItem {
+                brain: coord.0,
+                id: eq.id,
+                left_id: eq.left.0.clone(),
+                left_label: eq.left_label.clone(),
+                right_id: eq.right.0.clone(),
+                right_label: eq.right_label.clone(),
+                source: eq.source.clone(),
+                reason: eq.reason.clone(),
+                active: eq.is_active(),
+                created_at: eq.created_at,
+            });
+        }
+    }
+
+    items.sort_by_key(|a| std::cmp::Reverse(a.created_at));
+    Ok(Json(items))
+}
+use serde::Deserialize;
+use serde_json::json;
+use std::collections::BTreeMap;
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct WikipediaReview {
+    pub source: String,
+    pub excerpt: String,
+    pub examined_at: i64,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct HypothesisReview {
+    pub id: u64,
+    pub revision: usize,
+    pub statement: String,
+    pub examinations: u64,
+    pub examined_at: i64,
+    pub reports: usize,
+    pub supports: usize,
+    pub contradicts: usize,
+    pub contradictions: Vec<String>,
+    pub questions: Vec<String>,
+    pub wikipedia: Option<WikipediaReview>,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct ConceptReview {
+    pub brain: u8,
+    pub label: String,
+    pub contradictions: Vec<String>,
+    pub question: String,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct NightSubject {
+    pub label: String,
+    pub kind: String,
+    pub contradictions: Vec<String>,
+}
+
+#[derive(Default, Serialize, Deserialize, Clone)]
+pub struct NightSummary {
+    pub cycles: u64,
+    pub concept_examinations: u64,
+    pub hypothesis_examinations: u64,
+    pub last_run: i64,
+    pub subjects: BTreeMap<String, NightSubject>,
+}
+
+#[derive(Default, Deserialize)]
+struct ReviewState {
+    #[serde(default)]
+    pub concept_examinations: u64,
+    #[serde(default)]
+    pub hypothesis_examinations: u64,
+    #[serde(default)]
+    pub last_run: Option<i64>,
+    #[serde(default)]
+    pub concepts: Vec<ConceptReview>,
+    #[serde(default)]
+    pub hypotheses: BTreeMap<String, HypothesisReview>,
+    #[serde(default)]
+    pub summaries: BTreeMap<String, NightSummary>,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind", content = "value")]
+enum NightItem<'a> {
+    Hypothesis(&'a HypothesisReview),
+    Concept(&'a ConceptReview),
+}
+
+pub async fn k_night(State(state): State<AppState>) -> Result<Json<serde_json::Value>, StatusCode> {
+    let night = read_night_review_state(&state.data_path)?;
+    let mut items = Vec::new();
+
+    if let Some(ref review_state) = night {
+        let mut reviews: Vec<_> = review_state.hypotheses.values().collect();
+        reviews.sort_by(|a, b| b.examined_at.cmp(&a.examined_at));
+        for review in reviews {
+            items.push(NightItem::Hypothesis(review));
+        }
+        for concept in &review_state.concepts {
+            items.push(NightItem::Concept(concept));
+        }
+    }
+
+    Ok(Json(json!({
+        "concept_examinations": night.as_ref().map_or(0, |n| n.concept_examinations),
+        "hypothesis_examinations": night.as_ref().map_or(0, |n| n.hypothesis_examinations),
+        "last_run": night.as_ref().and_then(|n| n.last_run),
+        "items": items
+    })))
+}
+
+fn read_night_review_state(data_path: &StdPath) -> Result<Option<ReviewState>, StatusCode> {
+    let dir = data_path
+        .parent()
+        .unwrap_or_else(|| StdPath::new("/mnt/kognitara"));
+
+    let candidates = [
+        dir.join("research").join("night-review.state"),
+        dir.join("night-review.state"),
+    ];
+
+    for path in candidates {
+        match fs::read(&path) {
+            Ok(data) => {
+                return serde_json::from_slice::<ReviewState>(&data)
+                    .map(Some)
+                    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return Err(StatusCode::SERVICE_UNAVAILABLE),
+        }
+    }
+
+    Ok(None)
+}
+
+pub async fn k_morning(
+    State(state): State<AppState>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let night = read_night_review_state(&state.data_path)?;
+    let latest = night.as_ref().and_then(|s| s.summaries.last_key_value());
+
+    if let Some((date, summary)) = latest {
+        let subjects: Vec<_> = summary.subjects.values().collect();
+        let flagged_count = summary
+            .subjects
+            .values()
+            .filter(|s| !s.contradictions.is_empty())
+            .count();
+
+        Ok(Json(json!({
+            "summary": {
+                "date": date,
+                "cycles": summary.cycles,
+                "concept_examinations": summary.concept_examinations,
+                "hypothesis_examinations": summary.hypothesis_examinations,
+                "last_run": summary.last_run,
+                "subjects_count": summary.subjects.len(),
+                "flagged_count": flagged_count,
+            },
+            "subjects": subjects
+        })))
+    } else {
+        Ok(Json(json!({
+            "summary": null,
+            "subjects": []
+        })))
+    }
+}
+
 pub async fn k_status(State(state): State<AppState>) -> Result<Json<StatusResponse>, StatusCode> {
     let mind = state.mind().await?;
     let now = klm::current_timestamp();
@@ -601,6 +804,9 @@ async fn main() {
     };
 
     let app = Router::new()
+        .route("/equivalences", get(k_equivalences))
+        .route("/night", get(k_night))
+        .route("/morning", get(k_morning))
         .route("/status", get(k_status))
         .route("/brains", get(k_brains))
         .route("/proposals", get(k_proposals))
