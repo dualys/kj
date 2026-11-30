@@ -132,6 +132,126 @@ pub struct EquivalenceItem {
     pub active: bool,
     pub created_at: i64,
 }
+#[derive(Deserialize)]
+struct ResearchTrace {
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub source_url: String,
+    #[serde(default)]
+    pub snippet: String,
+}
+
+#[derive(Deserialize)]
+struct ResearchObservation {
+    #[serde(default)]
+    pub topic: String,
+    pub trace: ResearchTrace,
+}
+
+#[derive(Serialize)]
+pub struct ResearchItem {
+    pub id: String,
+    pub topic: String,
+    pub title: String,
+    pub domain: String,
+    pub source_url: String,
+    pub snippet: String,
+    pub imported: bool,
+    pub timestamp: i64,
+}
+
+#[derive(Deserialize, Default)]
+struct ResearchQueueInfo {
+    #[serde(default)]
+    pub pending: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub visited: Vec<String>,
+    #[serde(default)]
+    pub next_topic: usize,
+}
+
+#[derive(Serialize)]
+pub struct ResearchResponse {
+    pub pending_count: usize,
+    pub visited_count: usize,
+    pub next_topic_index: usize,
+    pub items: Vec<ResearchItem>,
+}
+
+pub async fn k_research(
+    State(state): State<AppState>,
+) -> Result<Json<ResearchResponse>, StatusCode> {
+    let mind = state.mind().await?;
+    let dir = state
+        .data_path
+        .parent()
+        .unwrap_or_else(|| StdPath::new("/mnt/kognitara"))
+        .join("research");
+
+    // 1. Lecture des compteurs de la file d'attente (queue.state)
+    let queue_info: ResearchQueueInfo = fs::read(dir.join("queue.state"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default();
+
+    // 2. Lecture des observations récoltées (*.json)
+    let mut items = Vec::new();
+    if let Ok(entries) = fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("json") {
+                continue;
+            }
+            let Some(id) = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(str::to_string)
+            else {
+                continue;
+            };
+            let timestamp = entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+
+            if let Ok(raw) = fs::read(&path)
+                && let Ok(obs) = serde_json::from_slice::<ResearchObservation>(&raw)
+            {
+                let domain = obs
+                    .trace
+                    .source_url
+                    .strip_prefix("https://")
+                    .and_then(|s| s.split('/').next())
+                    .unwrap_or("fr.wikipedia.org")
+                    .to_string();
+
+                items.push(ResearchItem {
+                    imported: mind.imported_research.contains(&id),
+                    id,
+                    topic: obs.topic,
+                    title: obs.trace.title,
+                    domain,
+                    source_url: obs.trace.source_url,
+                    snippet: obs.trace.snippet,
+                    timestamp,
+                });
+            }
+        }
+    }
+
+    items.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
+
+    Ok(Json(ResearchResponse {
+        pending_count: queue_info.pending.len(),
+        visited_count: queue_info.visited.len(),
+        next_topic_index: queue_info.next_topic,
+        items,
+    }))
+}
 
 pub async fn k_equivalences(
     State(state): State<AppState>,
@@ -804,6 +924,7 @@ async fn main() {
     };
 
     let app = Router::new()
+        .route("/research", get(k_research))
         .route("/equivalences", get(k_equivalences))
         .route("/night", get(k_night))
         .route("/morning", get(k_morning))
