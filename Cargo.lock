@@ -656,7 +656,23 @@ dependencies = [
  "axum",
  "clap",
  "klm",
+ "kog",
  "libc",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tower-http",
+]
+
+[[package]]
+name = "kj"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f51851661f3f157e213b21e6759ce766b970ced15a91590135697e63fca00c54"
+dependencies = [
+ "axum",
+ "clap",
+ "klm",
  "serde",
  "serde_json",
  "tokio",
@@ -685,6 +701,16 @@ dependencies = [
  "serde",
  "serde_json",
  "tiny_http",
+]
+
+[[package]]
+name = "kog"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a7dea722f4d6172bfc5d1b2b9e37f1a21bd7a0239c1ce818dd2a37a96f051f2c"
+dependencies = [
+ "clap",
+ "kj 0.1.1 (registry+https://github.com/rust-lang/crates.io-index)",
 ]
 
 [[package]]

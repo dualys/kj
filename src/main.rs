@@ -1,5 +1,8 @@
 use axum::http::Method;
+use axum::http::header;
 use axum::http::header::{AUTHORIZATION, CONTENT_TYPE};
+use axum::response::IntoResponse;
+use axum::routing::post;
 use axum::{
     Json,
     extract::{Path, State},
@@ -8,6 +11,7 @@ use axum::{
 use axum::{Router, routing::get};
 use klm::storage::KpackRecipe;
 use klm::{EvidenceRelation, Kognitara};
+use kog::{KogBook, KogBridge, KogLesson, MarginConfig, PrintProfile};
 use serde::Serialize;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
@@ -38,12 +42,6 @@ pub struct TreeLink {
     pub target: String,
     pub relation: String,
     pub weight: f32,
-}
-
-#[derive(Serialize)]
-pub struct TreeResponse {
-    pub nodes: Vec<TreeNode>,
-    pub edges: Vec<TreeLink>,
 }
 
 #[derive(Serialize)]
@@ -177,6 +175,366 @@ pub struct ResearchResponse {
     pub visited_count: usize,
     pub next_topic_index: usize,
     pub items: Vec<ResearchItem>,
+}
+
+#[derive(Serialize)]
+pub struct TreeConceptDto {
+    pub id: String,
+    pub label: String,
+    pub description: String,
+    pub confidence: f32,
+    pub brain: u8,
+}
+
+#[derive(Serialize)]
+pub struct TreeEdgeDto {
+    pub from: String,
+    pub to: String,
+    pub relation: String,
+    pub weight: f32,
+}
+
+#[derive(Serialize)]
+pub struct TreeResponse {
+    pub concepts: Vec<TreeConceptDto>,
+    pub edges: Vec<TreeEdgeDto>,
+}
+
+pub async fn k_tree(State(state): State<AppState>) -> Result<Json<TreeResponse>, StatusCode> {
+    let mind = state.mind().await?;
+    let mut concepts = Vec::new();
+    let mut edges = Vec::new();
+
+    for (coord, brain) in &mind.swarm.brains {
+        for (cid, concept) in &brain.tree.concepts {
+            concepts.push(TreeConceptDto {
+                id: cid.0.clone(),
+                label: concept.label.clone(),
+                description: concept.description.clone(),
+                confidence: concept.confidence,
+                brain: coord.0,
+            });
+        }
+        for edge in &brain.tree.edges {
+            edges.push(TreeEdgeDto {
+                from: edge.source.0.clone(),
+                to: edge.target.0.clone(),
+                relation: format!("{:?}", edge.relation_type),
+                weight: edge.weight,
+            });
+        }
+    }
+
+    Ok(Json(TreeResponse { concepts, edges }))
+}
+
+#[derive(Serialize)]
+pub struct BridgeDto {
+    pub target: String,
+    pub note: String,
+}
+
+#[derive(Serialize)]
+pub struct LessonDto {
+    pub file_name: String,
+    pub slug: String,
+    pub title: String,
+    pub family: String,
+    pub level: String,
+    pub roots: Vec<String>,
+    pub essence: String,
+    pub example: String,
+    pub bridges: Vec<BridgeDto>,
+    pub question: String,
+}
+
+#[derive(Serialize)]
+pub struct BookDto {
+    pub file_name: String,
+    pub slug: String,
+    pub title: String,
+    pub subtitle: String,
+    pub family: String,
+    pub commission: String,
+    pub chapters: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct PrintProfileDto {
+    pub file_name: String,
+    pub name: String,
+    pub paper: String,
+    pub font_family: String,
+    pub font_size_pt: f32,
+    pub line_leading_em: f32,
+    pub lang: String,
+    pub justify: bool,
+    pub accent_hex: String,
+    pub inside_mm: f32,
+    pub outside_mm: f32,
+    pub top_mm: f32,
+    pub bottom_mm: f32,
+}
+
+impl PrintProfileDto {
+    fn from_model(file_name: String, p: &PrintProfile) -> Self {
+        Self {
+            file_name,
+            name: p.name.clone(),
+            paper: p.paper.clone(),
+            font_family: p.font_family.clone(),
+            font_size_pt: p.font_size_pt,
+            line_leading_em: p.line_leading_em,
+            lang: p.lang.clone(),
+            justify: p.justify,
+            accent_hex: p.accent_hex.clone(),
+            inside_mm: p.margins.inside_mm,
+            outside_mm: p.margins.outside_mm,
+            top_mm: p.margins.top_mm,
+            bottom_mm: p.margins.bottom_mm,
+        }
+    }
+
+    fn to_model(&self) -> PrintProfile {
+        PrintProfile {
+            name: self.name.clone(),
+            paper: self.paper.clone(),
+            font_family: self.font_family.clone(),
+            font_size_pt: self.font_size_pt,
+            line_leading_em: self.line_leading_em,
+            lang: self.lang.clone(),
+            justify: self.justify,
+            accent_hex: self.accent_hex.clone(),
+            margins: MarginConfig {
+                inside_mm: self.inside_mm,
+                outside_mm: self.outside_mm,
+                top_mm: self.top_mm,
+                bottom_mm: self.bottom_mm,
+            },
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub struct StudioPayload {
+    pub lessons: Vec<LessonDto>,
+    pub books: Vec<BookDto>,
+    pub styles: Vec<PrintProfileDto>,
+}
+
+fn lessons_dir_from_state(state: &AppState) -> std::path::PathBuf {
+    state
+        .data_path
+        .parent()
+        .unwrap_or_else(|| StdPath::new("/mnt/kognitara"))
+        .join("lessons")
+}
+
+pub async fn k_studio(State(state): State<AppState>) -> Json<StudioPayload> {
+    let dir = lessons_dir_from_state(&state);
+    let mut lessons = Vec::new();
+    let mut books = Vec::new();
+    let mut styles = Vec::new();
+
+    if let Ok(entries) = fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(file_name) = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(str::to_string)
+            else {
+                continue;
+            };
+            let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
+            let Ok(raw) = fs::read_to_string(&path) else {
+                continue;
+            };
+
+            match ext {
+                "kog" => {
+                    if let Ok(l) = KogLesson::from_kog(&raw) {
+                        lessons.push(LessonDto {
+                            file_name,
+                            slug: l.slug,
+                            title: l.title,
+                            family: l.family,
+                            level: l.level,
+                            roots: l.roots,
+                            essence: l.essence,
+                            example: l.example,
+                            bridges: l
+                                .bridges
+                                .into_iter()
+                                .map(|b: KogBridge| BridgeDto {
+                                    target: b.target,
+                                    note: b.note,
+                                })
+                                .collect(),
+                            question: l.question,
+                        });
+                    }
+                }
+                "kogbook" => {
+                    if let Ok(b) = KogBook::from_kogbook(&raw) {
+                        books.push(BookDto {
+                            file_name,
+                            slug: b.slug,
+                            title: b.title,
+                            subtitle: b.subtitle,
+                            family: b.family,
+                            commission: b.commission,
+                            chapters: b.chapters,
+                        });
+                    }
+                }
+                "kogstyle" => {
+                    let p = PrintProfile::from_kogstyle(&raw);
+                    styles.push(PrintProfileDto::from_model(file_name, &p));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if styles.is_empty() {
+        styles.push(PrintProfileDto::from_model(
+            "default.kogstyle".to_string(),
+            &PrintProfile::default(),
+        ));
+    }
+
+    lessons.sort_by(|a, b| a.title.cmp(&b.title));
+    books.sort_by(|a, b| a.title.cmp(&b.title));
+
+    Json(StudioPayload {
+        lessons,
+        books,
+        styles,
+    })
+}
+
+pub async fn k_save_style(
+    State(state): State<AppState>,
+    Json(dto): Json<PrintProfileDto>,
+) -> Result<Json<PrintProfileDto>, StatusCode> {
+    let dir = lessons_dir_from_state(&state);
+    fs::create_dir_all(&dir).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let safe_slug: String = dto
+        .name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect::<String>()
+        .trim_matches('-')
+        .to_string();
+    let file_name = if safe_slug.is_empty() {
+        "custom.kogstyle".to_string()
+    } else {
+        format!("{safe_slug}.kogstyle")
+    };
+
+    let model = dto.to_model();
+    fs::write(dir.join(&file_name), model.to_kogstyle())
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    Ok(Json(PrintProfileDto::from_model(file_name, &model)))
+}
+
+#[derive(Deserialize)]
+pub struct CompilePdfRequest {
+    pub target_file: String, // ex: "contrepoint.kog" ou "lharmonie-contrepoint-bach.kogbook"
+    pub profile: PrintProfileDto,
+}
+
+pub async fn k_compile_pdf(
+    State(state): State<AppState>,
+    Json(req): Json<CompilePdfRequest>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let dir = lessons_dir_from_state(&state);
+    let safe_name = StdPath::new(&req.target_file)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or((StatusCode::BAD_REQUEST, "Invalid file name".into()))?;
+    let target_path = dir.join(safe_name);
+
+    let raw = fs::read_to_string(&target_path)
+        .map_err(|e| (StatusCode::NOT_FOUND, format!("File not found: {e}")))?;
+
+    let profile = req.profile.to_model();
+    let typ_source = if safe_name.ends_with(".kogbook") {
+        let book =
+            KogBook::from_kogbook(&raw).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+        let mut chapters = Vec::new();
+        for ch in &book.chapters {
+            if let Ok(ch_raw) = fs::read_to_string(dir.join(ch))
+                && let Ok(lesson) = KogLesson::from_kog(&ch_raw)
+            {
+                chapters.push(lesson);
+            }
+        }
+        book.to_typst_book(&chapters, &profile)
+    } else {
+        let lesson =
+            KogLesson::from_kog(&raw).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+        lesson.to_typst_document(&profile)
+    };
+
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let tmp_typ = std::env::temp_dir().join(format!("kog_{stamp}.typ"));
+    let tmp_pdf = std::env::temp_dir().join(format!("kog_{stamp}.pdf"));
+
+    fs::write(&tmp_typ, &typ_source)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let status = std::process::Command::new("typst")
+        .arg("compile")
+        .arg(&tmp_typ)
+        .arg(&tmp_pdf)
+        .status()
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Typst error: {e}"),
+            )
+        })?;
+
+    let _ = fs::remove_file(&tmp_typ);
+
+    if !status.success() {
+        return Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Typst compilation failed".into(),
+        ));
+    }
+
+    let pdf_bytes =
+        fs::read(&tmp_pdf).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let _ = fs::remove_file(&tmp_pdf);
+
+    let out_name = safe_name
+        .trim_end_matches(".kogbook")
+        .trim_end_matches(".kog");
+
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/pdf".to_string()),
+            (
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{out_name}.pdf\""),
+            ),
+        ],
+        pdf_bytes,
+    ))
 }
 
 pub async fn k_research(
@@ -512,38 +870,6 @@ fn check_disk_full(path: &StdPath) -> bool {
         }
     }
     false
-}
-
-pub async fn k_tree(State(state): State<AppState>) -> Result<Json<TreeResponse>, StatusCode> {
-    let mind = state.mind().await?;
-    let mut nodes = Vec::new();
-    let mut edges = Vec::new();
-
-    for (coord, brain) in &mind.swarm.brains {
-        for concept in brain.tree.concepts.values() {
-            nodes.push(TreeNode {
-                id: concept.id.0.clone(),
-                brain: coord.0,
-                label: concept.label.clone(),
-                description: concept.description.clone(),
-                origin: format!("{:?}", concept.origin),
-                confidence: concept.confidence,
-                plasticity: concept.plasticity,
-                affective_valence: concept.affective_valence,
-                tags: concept.tags.clone(),
-            });
-        }
-        for edge in &brain.tree.edges {
-            edges.push(TreeLink {
-                source: edge.source.0.clone(),
-                target: edge.target.0.clone(),
-                relation: format!("{:?}", edge.relation_type),
-                weight: edge.weight,
-            });
-        }
-    }
-
-    Ok(Json(TreeResponse { nodes, edges }))
 }
 
 pub async fn k_proposals(State(state): State<AppState>) -> Result<Json<Vec<Proposal>>, StatusCode> {
@@ -924,6 +1250,9 @@ async fn main() {
     };
 
     let app = Router::new()
+        .route("/studio", get(k_studio))
+        .route("/studio/styles", post(k_save_style))
+        .route("/studio/pdf", post(k_compile_pdf))
         .route("/research", get(k_research))
         .route("/equivalences", get(k_equivalences))
         .route("/night", get(k_night))
