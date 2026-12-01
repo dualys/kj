@@ -9,12 +9,11 @@ use axum::{
     http::StatusCode,
 };
 use axum::{Router, routing::get};
-use klm::storage::KpackRecipe;
+use kj::read_latest_recipe;
 use klm::{EvidenceRelation, Kognitara};
 use kog::{KogBook, KogBridge, KogLesson, MarginConfig, PrintProfile};
 use serde::Serialize;
-use std::fs::{self, File};
-use std::io::{BufRead, BufReader};
+use std::fs::{self};
 use std::net::SocketAddr;
 use std::path::Path as StdPath;
 use std::path::PathBuf;
@@ -600,9 +599,7 @@ pub async fn k_research(
             }
         }
     }
-
-    items.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
-
+    items.sort_by_key(|a| std::cmp::Reverse(a.timestamp));
     Ok(Json(ResearchResponse {
         pending_count: queue_info.pending.len(),
         visited_count: queue_info.visited.len(),
@@ -716,7 +713,7 @@ pub async fn k_night(State(state): State<AppState>) -> Result<Json<serde_json::V
 
     if let Some(ref review_state) = night {
         let mut reviews: Vec<_> = review_state.hypotheses.values().collect();
-        reviews.sort_by(|a, b| b.examined_at.cmp(&a.examined_at));
+        reviews.sort_by_key(|a| std::cmp::Reverse(a.examined_at));
         for review in reviews {
             items.push(NightItem::Hypothesis(review));
         }
@@ -987,22 +984,9 @@ pub async fn k_diff(
 
     Ok(Json(response))
 }
-
 pub fn load_kognitara(path: &std::path::Path) -> Result<Kognitara, String> {
-    let file = File::open(path).map_err(|e| format!("Cannot open registry: {e}"))?;
-    let reader = BufReader::new(file);
-
-    let mut last_valid_recipe: Option<KpackRecipe> = None;
-    let mut lines_count = 0usize;
-
-    for line in reader.lines().map_while(Result::ok) {
-        if let Ok(recipe) = serde_json::from_str::<KpackRecipe>(&line) {
-            last_valid_recipe = Some(recipe);
-            lines_count += 1;
-        }
-    }
-
-    let recipe = last_valid_recipe.ok_or("No valid Kpack recipe found in the registry")?;
+    let recipe = read_latest_recipe(path)
+        .ok_or_else(|| "No valid Kpack recipe found in the registry".to_string())?;
 
     let json_bytes = recipe
         .decode()
@@ -1012,12 +996,12 @@ pub fn load_kognitara(path: &std::path::Path) -> Result<Kognitara, String> {
         .map_err(|e| format!("Failed to reconstruct Kognitara: {e}"))?;
 
     println!(
-        "Loaded from iteration {} — Sanctuary: {} — Epoch: {}",
-        lines_count, mind.sanctuary.sanctuary_name, mind.swarm.global_epoch
+        "Loaded — Sanctuary: {} — Epoch: {}",
+        mind.sanctuary.sanctuary_name, mind.swarm.global_epoch
     );
-
     Ok(mind)
 }
+
 pub struct SnapshotCache {
     mind: Arc<Kognitara>,
     modified: Option<SystemTime>,
@@ -1076,7 +1060,7 @@ fn get_systemd_next_elapse(unit: &str) -> Option<i64> {
     }
     let date_str = format!(
         "{} {} {}",
-        parts.get(0).expect(""),
+        parts.first().expect(""),
         parts.get(1).expect(""),
         parts.get(2).expect("")
     );
