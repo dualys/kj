@@ -53,6 +53,19 @@ pub struct DiffResponse {
     pub impact: Impact,
     pub reflections: Vec<ReflectionInfo>,
 }
+#[derive(Serialize)]
+pub struct StudyProgressDto {
+    pub topic: String,
+    pub affinity: f32,
+    pub chapters_ready: usize,
+    pub target_chapters: usize,
+}
+
+#[derive(Deserialize, Default)]
+struct StudyMemoryFile {
+    #[serde(default)]
+    interests: std::collections::HashMap<String, f32>,
+}
 
 #[derive(Serialize)]
 pub struct TimeInfo {
@@ -313,12 +326,12 @@ impl PrintProfileDto {
         }
     }
 }
-
 #[derive(Serialize)]
 pub struct StudioPayload {
     pub lessons: Vec<LessonDto>,
     pub books: Vec<BookDto>,
     pub styles: Vec<PrintProfileDto>,
+    pub studies: Vec<StudyProgressDto>,
 }
 
 fn lessons_dir_from_state(state: &AppState) -> std::path::PathBuf {
@@ -405,11 +418,48 @@ pub async fn k_studio(State(state): State<AppState>) -> Json<StudioPayload> {
 
     lessons.sort_by(|a, b| a.title.cmp(&b.title));
     books.sort_by(|a, b| a.title.cmp(&b.title));
+    let root_dir = state
+        .data_path
+        .parent()
+        .unwrap_or_else(|| StdPath::new("/mnt/kognitara"));
+    let study_mem: StudyMemoryFile = fs::read(root_dir.join("study_affinities.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+
+    let mut studies: Vec<StudyProgressDto> = study_mem
+        .interests
+        .into_iter()
+        .map(|(topic, affinity)| {
+            let needle = topic.to_lowercase();
+            let chapters_ready = lessons
+                .iter()
+                .filter(|l| {
+                    l.title.to_lowercase().contains(&needle)
+                        || l.essence.to_lowercase().contains(&needle)
+                        || l.roots.iter().any(|r| r.to_lowercase().contains(&needle))
+                })
+                .count();
+            StudyProgressDto {
+                topic,
+                affinity,
+                chapters_ready,
+                target_chapters: 100,
+            }
+        })
+        .collect();
+    studies.sort_by(|a, b| {
+        b.affinity
+            .partial_cmp(&a.affinity)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.topic.cmp(&b.topic))
+    });
 
     Json(StudioPayload {
         lessons,
         books,
         styles,
+        studies,
     })
 }
 
